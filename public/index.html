@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SafeBrowse</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0f0f0f;
+  color: #e0e0e0;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: #1a1a1a;
+  border-bottom: 1px solid #333;
+  flex-shrink: 0;
+}
+.nav-btn {
+  background: #2a2a2a;
+  border: 1px solid #444;
+  color: #ccc;
+  padding: 5px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  transition: background 0.15s;
+}
+.nav-btn:hover { background: #3a3a3a; }
+.nav-btn:active { background: #4a4a4a; }
+.nav-btn:disabled { opacity: 0.4; cursor: default; }
+.url-bar {
+  flex: 1;
+  background: #2a2a2a;
+  border: 1px solid #444;
+  color: #e0e0e0;
+  padding: 6px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  outline: none;
+  font-family: inherit;
+  min-width: 0;
+}
+.url-bar:focus { border-color: #4a9eff; }
+.canvas-wrap {
+  flex: 1;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #111;
+  position: relative;
+}
+canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  image-rendering: auto;
+}
+.status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: #666;
+  background: #1a1a1a;
+  border-top: 1px solid #333;
+  flex-shrink: 0;
+}
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+.status-dot.connected { background: #4caf50; }
+.status-dot.disconnected { background: #f44336; }
+.status-dot.connecting { background: #ff9800; }
+#loading {
+  position: fixed;
+  inset: 0;
+  background: #0f0f0f;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  z-index: 100;
+  transition: opacity 0.5s;
+}
+#loading.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+.spinner {
+  width: 32px;
+  height: 32px;
+  border: 3px solid #333;
+  border-top-color: #4a9eff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.loading-text { font-size: 16px; color: #888; }
+</style>
+</head>
+<body>
+<div id="loading">
+  <div class="spinner"></div>
+  <div class="loading-text">Starting secure browser session...</div>
+</div>
+<div class="toolbar">
+  <button class="nav-btn" id="backBtn" disabled title="Back">&#x25C0;</button>
+  <button class="nav-btn" id="fwdBtn" disabled title="Forward">&#x25B6;</button>
+  <button class="nav-btn" id="reloadBtn" title="Reload">&#x21BB;</button>
+  <input class="url-bar" id="urlBar" placeholder="Enter URL or search..." spellcheck="false" autofocus />
+  <button class="nav-btn" id="goBtn" title="Go">Go</button>
+  <button class="nav-btn" id="newBtn" title="New Session">+</button>
+</div>
+<div class="canvas-wrap">
+  <canvas id="browserCanvas"></canvas>
+</div>
+<div class="status-bar">
+  <span><span class="status-dot connecting" id="statusDot"></span><span id="statusText">Connecting...</span></span>
+  <span id="urlDisplay"></span>
+</div>
+<script>
+const canvas = document.getElementById('browserCanvas');
+const ctx = canvas.getContext('2d');
+const urlBar = document.getElementById('urlBar');
+const backBtn = document.getElementById('backBtn');
+const fwdBtn = document.getElementById('fwdBtn');
+const reloadBtn = document.getElementById('reloadBtn');
+const goBtn = document.getElementById('goBtn');
+const newBtn = document.getElementById('newBtn');
+const statusText = document.getElementById('statusText');
+const statusDot = document.getElementById('statusDot');
+const urlDisplay = document.getElementById('urlDisplay');
+const loading = document.getElementById('loading');
+
+let ws = null;
+let viewport = { width: 1280, height: 720 };
+let currentUrl = '';
+let frameQueue = [];
+
+canvas.width = viewport.width;
+canvas.height = viewport.height;
+
+connect();
+
+function setStatus(state, text) {
+  statusDot.className = 'status-dot ' + state;
+  statusText.textContent = text;
+}
+
+function drawNextFrame() {
+  if (frameQueue.length === 0) return;
+  const msg = frameQueue[0];
+  const img = new Image();
+  img.onload = () => {
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ws.send(JSON.stringify({ type: 'ackFrame', frameSessionId: msg.frameSessionId }));
+    frameQueue.shift();
+    drawNextFrame();
+  };
+  img.src = 'data:image/jpeg;base64,' + msg.data;
+}
+
+function connect() {
+  setStatus('connecting', 'Connecting...');
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(protocol + '//' + location.host);
+
+  ws.onopen = () => setStatus('connected', 'Connected');
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    switch (msg.type) {
+      case 'ready':
+        loading.classList.add('hidden');
+        viewport = msg.viewport;
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        backBtn.disabled = false;
+        setStatus('connected', 'Session ready');
+        break;
+
+      case 'frame':
+        frameQueue.push(msg);
+        if (frameQueue.length === 1) drawNextFrame();
+        break;
+
+      case 'url':
+        currentUrl = msg.url;
+        urlBar.value = msg.url;
+        urlDisplay.textContent = msg.url;
+        break;
+
+      case 'error':
+        setStatus('disconnected', 'Error: ' + msg.message);
+        break;
+    }
+  };
+
+  ws.onclose = () => {
+    setStatus('disconnected', 'Disconnected');
+    loading.classList.remove('hidden');
+    loading.querySelector('.loading-text').textContent = 'Connection lost. Reconnecting...';
+    setTimeout(connect, 2000);
+  };
+
+  ws.onerror = () => {};
+}
+
+function send(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+goBtn.addEventListener('click', () => {
+  const url = urlBar.value.trim();
+  if (url) send({ type: 'navigate', url });
+});
+
+urlBar.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') goBtn.click();
+});
+
+backBtn.addEventListener('click', () => send({ type: 'back' }));
+fwdBtn.addEventListener('click', () => send({ type: 'forward' }));
+reloadBtn.addEventListener('click', () => send({ type: 'reload' }));
+newBtn.addEventListener('click', () => {
+  loading.classList.remove('hidden');
+  loading.querySelector('.loading-text').textContent = 'Starting new session...';
+  send({ type: 'newSession' });
+});
+
+function canvasCoords(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  return {
+    x: Math.round((e.clientX - rect.left) * scaleX),
+    y: Math.round((e.clientY - rect.top) * scaleY)
+  };
+}
+
+let mouseDown = false;
+let mouseMoveThrottle = 0;
+
+canvas.addEventListener('mousedown', (e) => {
+  mouseDown = true;
+  const { x, y } = canvasCoords(e);
+  send({
+    type: 'mouse',
+    event: {
+      type: 'mousePressed',
+      x, y,
+      button: e.button === 2 ? 'right' : 'left',
+      clickCount: e.detail
+    }
+  });
+});
+
+canvas.addEventListener('mouseup', (e) => {
+  mouseDown = false;
+  const { x, y } = canvasCoords(e);
+  send({
+    type: 'mouse',
+    event: {
+      type: 'mouseReleased',
+      x, y,
+      button: e.button === 2 ? 'right' : 'left',
+      clickCount: 1
+    }
+  });
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  const now = Date.now();
+  if (now - mouseMoveThrottle < 30) return;
+  mouseMoveThrottle = now;
+  const { x, y } = canvasCoords(e);
+  send({
+    type: 'mouse',
+    event: {
+      type: mouseDown ? 'mouseMoved' : 'mouseMoved',
+      x, y,
+      button: mouseDown ? (e.buttons & 2 ? 'right' : 'left') : 'none'
+    }
+  });
+});
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const { x, y } = canvasCoords(e);
+  send({
+    type: 'mouse',
+    event: {
+      type: 'mouseWheel',
+      x, y,
+      deltaX: e.deltaX,
+      deltaY: e.deltaY
+    }
+  });
+}, { passive: false });
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+document.addEventListener('keydown', (e) => {
+  if (e.target === urlBar) return;
+  let key = e.key;
+  if (key === 'Enter') key = '\r';
+  send({
+    type: 'key',
+    event: {
+      type: 'keyDown',
+      windowsVirtualKeyCode: e.keyCode,
+      key: key,
+      code: e.code,
+      text: key.length === 1 ? key : undefined,
+      modifiers: e.ctrlKey ? 2 : e.shiftKey ? 8 : e.altKey ? 1 : 0
+    }
+  });
+});
+
+document.addEventListener('keyup', (e) => {
+  if (e.target === urlBar) return;
+  let key = e.key;
+  if (key === 'Enter') key = '\r';
+  send({
+    type: 'key',
+    event: {
+      type: 'keyUp',
+      windowsVirtualKeyCode: e.keyCode,
+      key: key,
+      code: e.code,
+      modifiers: e.ctrlKey ? 2 : e.shiftKey ? 8 : e.altKey ? 1 : 0
+    }
+  });
+});
+
+
+</script>
+</body>
+</html>
